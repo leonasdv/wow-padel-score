@@ -73,6 +73,7 @@ export function HomeScreen() {
       players: newPlayers,
       numRounds: ev.totalRoundsEstimate > 0 ? ev.totalRoundsEstimate : d.numRounds,
       matchesPerPlayer: ev.matchesPerPlayer,
+      genderSplit: ev.genderSplit,
       groupCount: groups.length > 0 ? groups.length : d.groupCount,
       groupOf,
       advanceCount: ev.tournament?.advanceCount ?? d.advanceCount,

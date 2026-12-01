@@ -11,6 +11,8 @@ export interface DraftEvent {
   players: Player[];
   numRounds: number;
   matchesPerPlayer?: number;
+  /** Americano / Mixicano: keep every court single-gender. */
+  genderSplit?: boolean;
   /** Tournament Mode: how many groups, which group (0-based index) each player id is in, and how many per group advance. */
   groupCount: number;
   groupOf: Record<string, number>;

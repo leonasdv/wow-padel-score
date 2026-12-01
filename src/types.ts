@@ -85,6 +85,7 @@ export interface WowEvent {
   rounds: Round[];
   totalRoundsEstimate: number;
   matchesPerPlayer?: number; // optional target set at creation — every player/team gets exactly this many matches
+  genderSplit?: boolean; // Americano / Mixicano only — every court is all-male or all-female (M v M, F v F), never mixed
   currentRoundIndex: number; // 1-based index of active round
   status: EventStatus;
   createdAt: number;

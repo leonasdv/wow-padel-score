@@ -124,13 +124,24 @@ export function CreatePlayersScreen() {
     const digits = t.replace(/[^0-9]/g, '');
     setDraft((d) => ({ ...d, matchesPerPlayer: digits === '' ? undefined : Number(digits) }));
   };
-  const matchesFeasible = matchesPerPlayer == null || matchesPerPlayerIsFeasible(draft.format, draft.players, matchesPerPlayer);
+  // "Gender split court" — Americano / Mixicano only. Every court is all-male or all-female.
+  const splitAvailable = draft.format === 'americano' || draft.format === 'mixicano';
+  const genderSplit = splitAvailable && !!draft.genderSplit;
+  const countGender = (list: Player[], g: Gender) => list.filter((p) => p.gender === g).length;
+  const round1Players = draft.players.filter((p) => !p.skipFirstRound);
+  // Each gender present needs at least 4 players (one full court), including for round 1.
+  const splitValid =
+    !genderSplit ||
+    ([draft.players, round1Players] as Player[][]).every((list) =>
+      (['M', 'F'] as Gender[]).every((g) => countGender(list, g) === 0 || countGender(list, g) >= 4)
+    );
+  const matchesFeasible = matchesPerPlayer == null || matchesPerPlayerIsFeasible(draft.format, draft.players, matchesPerPlayer, genderSplit);
   const estimatedRounds =
-    !noRoundSetup && matchesPerPlayer != null && matchesFeasible && draft.players.length >= minRequired
-      ? estimateRoundsForMatchesPerPlayer(draft.format, draft.players, draft.courts, matchesPerPlayer)
+    !noRoundSetup && matchesPerPlayer != null && matchesFeasible && splitValid && draft.players.length >= minRequired
+      ? estimateRoundsForMatchesPerPlayer(draft.format, draft.players, draft.courts, matchesPerPlayer, genderSplit)
       : null;
 
-  const canGenerate = draft.players.length >= minRequired && round1Valid && !busy && (noRoundSetup || matchesFeasible);
+  const canGenerate = draft.players.length >= minRequired && round1Valid && splitValid && !busy && (noRoundSetup || matchesFeasible);
 
   let bracketHint = 'Add at least 3 players to build a bracket.';
   if (isKnockout && draft.players.length >= minRequired) {
@@ -163,6 +174,7 @@ export function CreatePlayersScreen() {
       status: 'draft',
       createdAt: Date.now(),
       resultBgIndex: 0,
+      ...(genderSplit ? { genderSplit: true } : {}),
     };
     const live = startEvent(base, draft.numRounds, isKnockout ? undefined : matchesPerPlayer);
     await addEvent(live);
@@ -291,6 +303,30 @@ export function CreatePlayersScreen() {
 
         <ImportReclubModal visible={showImport} isTeamMode={isTeamMode} onClose={() => setShowImport(false)} onImport={importNames} />
 
+        {splitAvailable && (
+          <View style={styles.matchesSection}>
+            <Pressable
+              style={styles.splitRow}
+              onPress={() => setDraft((d) => ({ ...d, genderSplit: !d.genderSplit }))}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: genderSplit }}
+            >
+              <View style={[styles.checkbox, genderSplit && styles.checkboxOn]}>
+                {genderSplit && <Ionicons name="checkmark" size={13} color={colors.courtNavy} />}
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.matchesLabel}>Gender split court (optional)</Text>
+                <Text style={styles.matchesHint}>Every match is men vs men or women vs women — never mixed.</Text>
+              </View>
+            </Pressable>
+            {genderSplit && !splitValid && (
+              <Text style={[styles.matchesHint, { color: colors.amber }]}>
+                Each gender needs at least 4 players (counting only those playing round 1) to fill a court.
+              </Text>
+            )}
+          </View>
+        )}
+
         {!noRoundSetup && (
           <View style={styles.matchesSection}>
             <View style={styles.matchesRow}>
@@ -387,6 +423,17 @@ const makeStyles = (colors: ColorPalette) =>
   idx: { fontSize: 12, fontWeight: '800', color: colors.textFaint, width: 20, flexShrink: 0, textAlign: 'center', fontVariant: ['tabular-nums'] },
   name: { flex: 1, fontWeight: '700', fontSize: 15, color: colors.textPrimary },
   skipTag: { fontSize: 10, fontWeight: '800', color: colors.amber, marginTop: 1 },
+  splitRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: colors.surfaceSunken,
+    borderWidth: 1,
+    borderColor: colors.hairline,
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+  },
   matchesSection: { paddingHorizontal: 24, paddingTop: 4, paddingBottom: 4 },
   matchesRow: {
     flexDirection: 'row',

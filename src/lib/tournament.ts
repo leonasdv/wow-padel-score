@@ -81,6 +81,64 @@ function pickSitOuts(
 }
 
 /**
+ * "Gender split court" seating: every court holds 4 players of the same gender, so seated players are
+ * grouped per gender in multiples of 4. Within each gender the fewest-played (then shortest streak) go
+ * first; across genders, the court allocation is the one that fills the most courts and, among those,
+ * seats the players who are most behind on games — so total matches stay even for everyone over time
+ * even when the M/F head-counts differ. Each returned group is one gender, length a multiple of 4.
+ */
+function pickSplitSeating(
+  players: Player[],
+  playCount: Record<string, number>,
+  courtCount: number,
+  cap: number | undefined,
+  streak: Record<string, number>,
+  rateOf?: (p: Player) => number
+): { groups: Player[][]; sitOuts: Player[] } {
+  const eligible = cap != null ? players.filter((p) => (playCount[p.id] ?? 0) < cap) : players;
+  const capped = cap != null ? players.filter((p) => (playCount[p.id] ?? 0) >= cap) : [];
+  const order = (list: Player[]) =>
+    shuffle(list).sort(
+      (a, b) =>
+        (playCount[a.id] ?? 0) - (playCount[b.id] ?? 0) ||
+        (streak[a.id] ?? 0) - (streak[b.id] ?? 0) ||
+        (rateOf ? rateOf(b) - rateOf(a) : 0)
+    );
+  const pools = [order(eligible.filter((p) => p.gender === 'M')), order(eligible.filter((p) => p.gender === 'F'))];
+  const costOf = (pool: Player[], courtsUsed: number) => {
+    let plays = 0;
+    let streaks = 0;
+    for (const p of pool.slice(0, courtsUsed * 4)) {
+      plays += playCount[p.id] ?? 0;
+      streaks += streak[p.id] ?? 0;
+    }
+    return { plays, streaks };
+  };
+
+  let best = { km: 0, kf: 0, plays: Infinity, streaks: Infinity };
+  const maxM = Math.floor(pools[0].length / 4);
+  const maxF = Math.floor(pools[1].length / 4);
+  for (let km = 0; km <= maxM; km++) {
+    for (let kf = 0; kf <= maxF && km + kf <= courtCount; kf++) {
+      const m = costOf(pools[0], km);
+      const f = costOf(pools[1], kf);
+      const plays = m.plays + f.plays;
+      const streaks = m.streaks + f.streaks;
+      const bestCourts = best.km + best.kf;
+      const courts = km + kf;
+      const better =
+        courts > bestCourts ||
+        (courts === bestCourts &&
+          (plays < best.plays || (plays === best.plays && (streaks < best.streaks || (streaks === best.streaks && Math.random() < 0.5)))));
+      if (better) best = { km, kf, plays, streaks };
+    }
+  }
+  const groups = [pools[0].slice(0, best.km * 4), pools[1].slice(0, best.kf * 4)].filter((g) => g.length > 0);
+  const sitOuts = [...pools[0].slice(best.km * 4), ...pools[1].slice(best.kf * 4), ...capped];
+  return { groups, sitOuts };
+}
+
+/**
  * Builds courts of 4 (two teams of 2) minimizing repeat partners/opponents seen so far. Runs the greedy
  * builder many times from random orders and keeps the arrangement with the lowest squared-repeat cost,
  * so everyone partners/faces everyone else once before any repeat happens.
@@ -239,7 +297,8 @@ export function generateRotationSchedule(
   totalRounds: number,
   startIndex = 0,
   seed?: RotationHistory,
-  matchesPerPlayer?: number
+  matchesPerPlayer?: number,
+  genderSplit?: boolean
 ): Round[] {
   // Greedy rounds can paint themselves into a corner, so build several full candidate schedules (each continuing
   // from `seed`, which is how mid-event substitutions/bench/add-player regenerate) and keep the one with the fewest
@@ -248,7 +307,7 @@ export function generateRotationSchedule(
   let best: Round[] = [];
   let bestCost = Infinity;
   for (let i = 0; i < attempts; i++) {
-    const candidate = generateRotationScheduleOnce(format, players, courts, totalRounds, startIndex, seed, matchesPerPlayer);
+    const candidate = generateRotationScheduleOnce(format, players, courts, totalRounds, startIndex, seed, matchesPerPlayer, genderSplit);
     const h = deriveRotationHistory(players, candidate);
     let cost = 0;
     for (const k of new Set([...Object.keys(h.opponentCount), ...Object.keys(seed?.opponentCount ?? {})])) {
@@ -274,8 +333,10 @@ function generateRotationScheduleOnce(
   totalRounds: number,
   startIndex = 0,
   seed?: RotationHistory,
-  matchesPerPlayer?: number
+  matchesPerPlayer?: number,
+  genderSplit?: boolean
 ): Round[] {
+  const split = !!genderSplit && format !== 'mix_americano';
   const playersById = Object.fromEntries(players.map((p) => [p.id, p]));
   const genderOf = format === 'mix_americano' ? (id: string) => playersById[id].gender : undefined;
   const partnerCount: Record<string, number> = { ...(seed?.partnerCount ?? {}) };
@@ -290,9 +351,23 @@ function generateRotationScheduleOnce(
   const roundLimit = matchesPerPlayer != null ? MAX_TARGET_ROUNDS : totalRounds;
   for (let r = 1; r <= roundLimit; r++) {
     if (matchesPerPlayer != null && players.every((p) => (playCount[p.id] ?? 0) >= matchesPerPlayer)) break;
-    const { active, sitOuts } = pickSitOuts(players, playCount, capacity, format === 'mix_americano', matchesPerPlayer, playStreak);
-    if (active.length < 4) break; // not enough players left needing a match to fill one — target unreachable for the rest
-    const quartets = buildQuartets(active.map((p) => p.id), partnerCount, opponentCount, genderOf);
+    let active: Player[];
+    let sitOuts: Player[];
+    let quartets: { teamA: string[]; teamB: string[] }[];
+    if (split) {
+      const seating = pickSplitSeating(players, playCount, courts.length, matchesPerPlayer, playStreak);
+      active = seating.groups.flat();
+      sitOuts = seating.sitOuts;
+      if (active.length < 4) break;
+      // Each gender's courts are built on their own, so no match ever mixes genders.
+      quartets = seating.groups.flatMap((g) => buildQuartets(g.map((p) => p.id), partnerCount, opponentCount));
+    } else {
+      const seating = pickSitOuts(players, playCount, capacity, format === 'mix_americano', matchesPerPlayer, playStreak);
+      active = seating.active;
+      sitOuts = seating.sitOuts;
+      if (active.length < 4) break; // not enough players left needing a match to fill one — target unreachable for the rest
+      quartets = buildQuartets(active.map((p) => p.id), partnerCount, opponentCount, genderOf);
+    }
     const matches: Match[] = quartets.map((q, i) => ({
       courtId: courts[i].id,
       teamA: q.teamA,
@@ -933,7 +1008,8 @@ function generateRankingRound(
   roundIndex: number,
   standings: Standing[],
   rounds: Round[],
-  matchesPerPlayer?: number
+  matchesPerPlayer?: number,
+  genderSplit?: boolean
 ): Round {
   const byId = Object.fromEntries(standings.map((s) => [s.player.id, s]));
   const playCount: Record<string, number> = Object.fromEntries(players.map((p) => [p.id, byId[p.id]?.played ?? 0]));
@@ -945,6 +1021,29 @@ function generateRankingRound(
     const s = byId[p.id];
     return s && s.played > 0 ? s.points / s.played : 0;
   };
+
+  if (genderSplit) {
+    // Gender split courts: each court is all-male or all-female. Seating still goes by fewest matches
+    // played, then ranking within each gender fills the courts best-to-worst, and each quartet is split
+    // to avoid repeat partners/opponents.
+    const { groups, sitOuts } = pickSplitSeating(players, playCount, courts.length, matchesPerPlayer, playStreak, rateOf);
+    const { partnerCount, opponentCount } = deriveRotationHistory(players, rounds);
+    const matches: Match[] = [];
+    for (const group of groups) {
+      const ranked = shuffle(group).sort((a, b) => rateOf(b) - rateOf(a));
+      for (let i = 0; i + 4 <= ranked.length; i += 4) {
+        const quartet = ranked.slice(i, i + 4).map((p) => p.id) as [string, string, string, string];
+        const { teamA, teamB } = bestQuartetSplit(quartet, partnerCount, opponentCount);
+        matches.push({ courtId: courts[matches.length].id, teamA, teamB, scoreA: null, scoreB: null });
+      }
+    }
+    const usedIds = new Set(matches.flatMap((m) => [...m.teamA, ...m.teamB]));
+    const sitOutIds = new Set(sitOuts.map((p) => p.id));
+    players.forEach((p) => {
+      if (!usedIds.has(p.id)) sitOutIds.add(p.id);
+    });
+    return { index: roundIndex, matches, sitOuts: [...sitOutIds], completed: false };
+  }
 
   if (format === 'mixicano') {
     const { partnerCount, opponentCount } = deriveRotationHistory(players, rounds);
@@ -1128,9 +1227,14 @@ export function generateTeamMexicanoRound(
  * needs equal male/female counts, since every match pairs one of each. Mixicano doesn't: with an
  * imbalance the surplus gender partners same-gender, so everyone can still reach the same count.
  */
-export function matchesPerPlayerIsFeasible(format: Format, players: Player[], matchesPerPlayer: number): boolean {
+export function matchesPerPlayerIsFeasible(format: Format, players: Player[], matchesPerPlayer: number, genderSplit = false): boolean {
   if (!Number.isFinite(matchesPerPlayer) || matchesPerPlayer <= 0) return false;
   if (isTeamFormat(format)) return (players.length * matchesPerPlayer) % 2 === 0;
+  if (genderSplit) {
+    // Courts are single-gender, so each gender must be able to split into whole matches on its own.
+    const males = players.filter((p) => p.gender === 'M').length;
+    return [males, players.length - males].every((n) => n === 0 || (n >= 4 && (n * matchesPerPlayer) % 4 === 0));
+  }
   // Mixicano tolerates an M/F imbalance (surplus players partner same-gender), so only Mix Americano needs equal counts.
   if (format === 'mix_americano') {
     const males = players.filter((p) => p.gender === 'M').length;
@@ -1140,7 +1244,7 @@ export function matchesPerPlayerIsFeasible(format: Format, players: Player[], ma
 }
 
 /** Estimates total rounds a matches-per-player target will produce, for preview before generating. */
-export function estimateRoundsForMatchesPerPlayer(format: Format, players: Player[], courts: Court[], matchesPerPlayer: number): number {
+export function estimateRoundsForMatchesPerPlayer(format: Format, players: Player[], courts: Court[], matchesPerPlayer: number, genderSplit = false): number {
   if (format === 'knockout' || format === 'tournament') return 0;
   if (isTeamFormat(format)) {
     // Round count only depends on capacity + fair appearance seating, not on how courts are paired —
@@ -1149,7 +1253,7 @@ export function estimateRoundsForMatchesPerPlayer(format: Format, players: Playe
   }
   // Mixicano seats purely by fewest-played (gender only shapes the teams), so its round count matches plain Americano.
   const rotationFormat: Format = format === 'mixicano' || format === 'mexicano' ? 'americano' : format;
-  return generateRotationSchedule(rotationFormat, players, courts, 0, 0, undefined, matchesPerPlayer).length;
+  return generateRotationSchedule(rotationFormat, players, courts, 0, 0, undefined, matchesPerPlayer, genderSplit).length;
 }
 
 export function startEvent(event: WowEvent, desiredRounds?: number, matchesPerPlayer?: number): WowEvent {
@@ -1189,21 +1293,21 @@ export function startEvent(event: WowEvent, desiredRounds?: number, matchesPerPl
     return { ...event, players, fixedTeams, rounds: [round], totalRoundsEstimate, currentRoundIndex: 1, status: 'live', matchesPerPlayer };
   }
   if (isRankingBased(event.format)) {
-    const round = generateRankingRound(event.format as 'mexicano' | 'mixicano', round1Players, event.courts, 1, [], [], matchesPerPlayer);
+    const round = generateRankingRound(event.format as 'mexicano' | 'mixicano', round1Players, event.courts, 1, [], [], matchesPerPlayer, event.genderSplit);
     const totalRoundsEstimate =
       matchesPerPlayer != null
-        ? estimateRoundsForMatchesPerPlayer(event.format, players, event.courts, matchesPerPlayer)
+        ? estimateRoundsForMatchesPerPlayer(event.format, players, event.courts, matchesPerPlayer, event.genderSplit)
         : (desiredRounds ?? estimateRounds(players.length, event.courts.length));
     return { ...event, players, rounds: [round], totalRoundsEstimate, currentRoundIndex: 1, status: 'live', matchesPerPlayer };
   }
   const totalRoundsEstimate = desiredRounds ?? estimateRounds(players.length, event.courts.length);
   let rounds: Round[];
   if (!hasFirstRoundSkips) {
-    rounds = generateRotationSchedule(event.format, players, event.courts, totalRoundsEstimate, 0, undefined, matchesPerPlayer);
+    rounds = generateRotationSchedule(event.format, players, event.courts, totalRoundsEstimate, 0, undefined, matchesPerPlayer, event.genderSplit);
   } else {
-    const round1 = generateRotationSchedule(event.format, round1Players, event.courts, 1, 0, undefined, undefined);
+    const round1 = generateRotationSchedule(event.format, round1Players, event.courts, 1, 0, undefined, undefined, event.genderSplit);
     const seed = deriveRotationHistory(players, round1);
-    const rest = generateRotationSchedule(event.format, players, event.courts, Math.max(totalRoundsEstimate - round1.length, 0), round1.length, seed, matchesPerPlayer);
+    const rest = generateRotationSchedule(event.format, players, event.courts, Math.max(totalRoundsEstimate - round1.length, 0), round1.length, seed, matchesPerPlayer, event.genderSplit);
     rounds = [...round1, ...rest];
   }
   return { ...event, players, rounds, totalRoundsEstimate: rounds.length, currentRoundIndex: 1, status: 'live', matchesPerPlayer };
@@ -1226,7 +1330,7 @@ export function advanceRound(event: WowEvent): WowEvent {
     return { ...event, rounds, currentRoundIndex: nextIndex };
   }
   const standings = computeStandings({ ...event, rounds });
-  const newRound = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, nextIndex, standings, rounds, event.matchesPerPlayer);
+  const newRound = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, nextIndex, standings, rounds, event.matchesPerPlayer, event.genderSplit);
   return { ...event, rounds: [...rounds, newRound], currentRoundIndex: nextIndex };
 }
 
@@ -1261,11 +1365,11 @@ export function extendRounds(event: WowEvent, additionalRounds: number): WowEven
     if (!wasFinished) return { ...event, totalRoundsEstimate, status: 'live' };
     const standings = computeStandings(event);
     const nextIndex = event.currentRoundIndex + 1;
-    const newRound = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, nextIndex, standings, event.rounds);
+    const newRound = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, nextIndex, standings, event.rounds, undefined, event.genderSplit);
     return { ...event, rounds: [...event.rounds, newRound], totalRoundsEstimate, currentRoundIndex: nextIndex, status: 'live' };
   }
   const seed = deriveRotationHistory(event.players, event.rounds);
-  const extra = generateRotationSchedule(event.format, activePlayers(event.players), event.courts, additionalRounds, event.rounds.length, seed);
+  const extra = generateRotationSchedule(event.format, activePlayers(event.players), event.courts, additionalRounds, event.rounds.length, seed, undefined, event.genderSplit);
   const rounds = [...event.rounds, ...extra];
   const currentRoundIndex = wasFinished ? event.currentRoundIndex + 1 : event.currentRoundIndex;
   return { ...event, rounds, totalRoundsEstimate: rounds.length, currentRoundIndex, status: 'live' };
@@ -1311,14 +1415,14 @@ export function addPlayerMidEvent(event: WowEvent, player: Player): WowEvent {
   }
   if (!isRankingBased(event.format)) {
     const seed = deriveRotationHistory(players, completed);
-    const regenerated = generateRotationSchedule(event.format, activePlayers(players), event.courts, remaining, completed.length, seed, event.matchesPerPlayer);
+    const regenerated = generateRotationSchedule(event.format, activePlayers(players), event.courts, remaining, completed.length, seed, event.matchesPerPlayer, event.genderSplit);
     const rounds = [...completed, ...regenerated];
     return { ...event, players, rounds, totalRoundsEstimate: rounds.length };
   }
   // Ranking formats keep the original totalRoundsEstimate as-is here — recomputing it against the
   // new roster would need each player's already-completed count seeded in, not just a fresh target.
   const standings = computeStandings({ ...event, players, rounds: completed });
-  const newCurrent = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(players), event.courts, event.currentRoundIndex, standings, completed, event.matchesPerPlayer);
+  const newCurrent = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(players), event.courts, event.currentRoundIndex, standings, completed, event.matchesPerPlayer, event.genderSplit);
   return { ...event, players, rounds: [...completed, newCurrent] };
 }
 
@@ -1340,12 +1444,12 @@ export function reshuffleUpcoming(event: WowEvent): WowEvent {
   }
   if (!isRankingBased(event.format)) {
     const seed = deriveRotationHistory(event.players, completed);
-    const regenerated = generateRotationSchedule(event.format, activePlayers(event.players), event.courts, remaining, completed.length, seed, event.matchesPerPlayer);
+    const regenerated = generateRotationSchedule(event.format, activePlayers(event.players), event.courts, remaining, completed.length, seed, event.matchesPerPlayer, event.genderSplit);
     return { ...event, rounds: [...completed, ...regenerated] };
   }
   // Ranking formats build one round at a time from standings — regenerate just the current round.
   const standings = computeStandings({ ...event, rounds: completed });
-  const cur = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, event.currentRoundIndex, standings, completed, event.matchesPerPlayer);
+  const cur = generateRankingRound(event.format as 'mexicano' | 'mixicano', activePlayers(event.players), event.courts, event.currentRoundIndex, standings, completed, event.matchesPerPlayer, event.genderSplit);
   return { ...event, rounds: [...completed, cur] };
 }
 
@@ -1383,7 +1487,7 @@ export function toggleBench(event: WowEvent, playerId: string): WowEvent {
     return updated; // one round at a time — the next generated round already excludes the bench
   }
   const seed = deriveRotationHistory(players, kept);
-  const regenerated = generateRotationSchedule(event.format, activePlayers(players), event.courts, remaining, kept.length, seed, event.matchesPerPlayer);
+  const regenerated = generateRotationSchedule(event.format, activePlayers(players), event.courts, remaining, kept.length, seed, event.matchesPerPlayer, event.genderSplit);
   const rounds = [...kept, ...regenerated];
   return { ...updated, rounds, totalRoundsEstimate: rounds.length };
 }
@@ -1448,7 +1552,7 @@ export function substituteParticipant(event: WowEvent, outgoingId: string, incom
   const generate = (count: number, startIndex: number) =>
     event.format === 'team_americano'
       ? generateTeamAmericanoSchedule(activeFixedTeams(event.fixedTeams!, event.players), event.courts, count, startIndex, deriveTeamHistory(event.fixedTeams!, history), event.matchesPerPlayer)
-      : generateRotationSchedule(event.format, activePlayers(event.players), event.courts, count, startIndex, deriveRotationHistory(event.players, history), event.matchesPerPlayer);
+      : generateRotationSchedule(event.format, activePlayers(event.players), event.courts, count, startIndex, deriveRotationHistory(event.players, history), event.matchesPerPlayer, event.genderSplit);
   const regenerated = generate(remaining, kept.length);
 
   // Fill the unscored slots after the swapped round with fresh rounds; scored ones stay in place.
